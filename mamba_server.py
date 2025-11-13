@@ -88,9 +88,15 @@ class MambaDPServer(InferenceServer):
 
 # TODO: Fix another worker spawned (taking minimal amount of memory)
 class MambaTPServer(InferenceServer):
+  def get_output_embeddings(self, last_hidden_layer: torch.Tensor) -> torch.Tensor:
+    return self.full_model.get_output_embeddings()(last_hidden_layer)
+  
+  def embedd_tokens(self, input_ids: torch.Tensor) -> torch.Tensor:
+    return self.full_model.get_input_embeddings()(input_ids)
+
   def load_models(self) -> list[nn.Module]:
-    full_model = MambaModel.from_pretrained("state-spaces/mamba-2.8b-hf").eval()
-    return split_model(full_model, self.n_gpus)
+    self.full_model = MambaModel.from_pretrained("state-spaces/mamba-2.8b-hf").eval()
+    return split_model(self.full_model, self.n_gpus)
   
   def split_input(self, input_embeds: torch.Tensor) -> list[torch.Tensor]:
     split_input_embeds = []

@@ -1,4 +1,4 @@
-"""Utility helpers for loading and serving Falcon-Mamba models."""
+"""Utility helpers for loading and serving Mamba models."""
 
 from __future__ import annotations
 import argparse
@@ -11,6 +11,7 @@ from typing import Any, Dict, Optional, Tuple, Type
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
+from mamba_server import server_factory
 
 MODEL_ID = "tiiuae/falcon-mamba-7b"
 CACHE_DIR = Path(__file__).resolve().parent.parent / "mamba_parallelism" / "hf-cache"
@@ -33,7 +34,7 @@ def _resolve_device(explicit_device: Optional[str] = None) -> torch.device:
 
 
 def load_model(cache_dir: Optional[Path] = None, device: Optional[str] = None):
-    """Load Falcon-Mamba with a configurable Hugging Face cache location."""
+    """Load Mamba with a configurable Hugging Face cache location."""
     resolved_cache = Path(cache_dir) if cache_dir else CACHE_DIR
     ensure_cache_dir(resolved_cache)
     target_device = _resolve_device(device)
@@ -55,14 +56,71 @@ def load_model(cache_dir: Optional[Path] = None, device: Optional[str] = None):
         tokenizer.pad_token = tokenizer.eos_token
     return model, tokenizer
 
+def generate(
+        model: InferenceServer, 
+        tokenizer: AutoTokenizer,
+        prompt: str, 
+        sequence_length: int = 512,
+        temperature: float = 1.0, 
+        top_p: float = 1.0, 
+        min_tokens: int|None = 10, 
+        max_tokens: int|None = 50, 
+        stop_on_eos: bool|None = True,
+    ):
+    """
+    Generate text autoregressively using this server's infer() method.
+    """
+    print("Min and Max token length", min_tokens, max_tokens)
+    # ---- Step 1: Tokenize ----
+    encoding = tokenizer(
+        prompt, 
+        return_tensors="pt", 
+        truncation=True, 
+        max_length=sequence_length, 
+        padding="max_length"
+    )
+    input_ids = encoding["input_ids"]
 
-class FalconMambaService:
-    """Thread-safe inference wrapper around a single-GPU Falcon-Mamba model."""
+    # ---- Step 2: Embedding ----
+    embeddings = model.embedd_tokens(input_ids)
+
+    # ---- Step 3: Autoregressive generation ----
+    lm_head = AutoModelForCausalLM.from_pretrained("state-spaces/mamba-2.8b-hf").eval().get_output_embeddings()
+    output_tokens = None
+    i = 0
+    while i < min_tokens:
+        output_ids = model.infer(embeddings.detach())
+
+        last_hidden = output_ids[:, -1, :]
+        logits = lm_head(last_hidden)
+
+        probs = torch.softmax(logits / temperature, dim=-1)
+        next_token = torch.multinomial(probs, num_samples=1)
+        
+        if output_tokens is None:
+            output_tokens = next_token
+        else:
+            output_tokens = torch.cat([output_tokens, next_token], dim=1)
+        
+        print(f"Output tokens: {output_tokens}")
+
+        embeddings = output_ids
+        i += 1
+    
+    print(f"Last Output tokens: {output_tokens}")
+    output_text = tokenizer.decode(output_tokens[0], skip_special_tokens=False)
+    print(f"Generated text: {output_text}")
+    return output_text
+    
+
+
+class MambaService:
+    """Thread-safe inference wrapper around a single-GPU Mamba model."""
 
     def __init__(self, model: AutoModelForCausalLM, tokenizer: AutoTokenizer):
         self.model = model
         self.tokenizer = tokenizer
-        self.device = next(model.parameters()).device
+        # self.device = next(model.parameters()).device
         self.lock = threading.Lock()
 
     def generate(
@@ -104,6 +162,19 @@ class FalconMambaService:
         if not stop_on_eos:
             generation_kwargs["eos_token_id"] = None
 
+        generate(
+            self.model, 
+            self.tokenizer, 
+            prompts, 
+            128, 
+            temperature, 
+            top_p, 
+            min_new_tokens, 
+            max_new_tokens, 
+            stop_on_eos
+        )
+        return {}
+
         encoded = self.tokenizer(
             prompts,
             return_tensors="pt",
@@ -144,10 +215,10 @@ class FalconMambaService:
         }
 
 
-class FalconMambaHTTPRequestHandler(BaseHTTPRequestHandler):
-    """Simple JSON-over-HTTP interface for Falcon-Mamba generation."""
+class MambaHTTPRequestHandler(BaseHTTPRequestHandler):
+    """Simple JSON-over-HTTP interface for Mamba generation."""
 
-    server_version = "FalconMambaHTTP/0.1"
+    server_version = "MambaHTTP/0.1"
     protocol_version = "HTTP/1.1"
 
     def _json_response(self, payload: Dict[str, Any], status: int = 200) -> None:
@@ -219,8 +290,8 @@ class FalconMambaHTTPRequestHandler(BaseHTTPRequestHandler):
         LOGGER.info("%s - %s", self.address_string(), format % args)
 
 
-class FalconMambaHTTPServer(ThreadingHTTPServer):
-    """HTTP server that exposes a Falcon-Mamba inference service."""
+class MambaHTTPServer(ThreadingHTTPServer):
+    """HTTP server that exposes a Mamba inference service."""
 
     daemon_threads = True
 
@@ -228,7 +299,7 @@ class FalconMambaHTTPServer(ThreadingHTTPServer):
         self,
         server_address: Tuple[str, int],
         RequestHandlerClass: Type[BaseHTTPRequestHandler],
-        service: FalconMambaService,
+        service: MambaService,
     ):
         super().__init__(server_address, RequestHandlerClass)
         self.service = service
@@ -240,16 +311,20 @@ def run_server(
     cache_dir: Optional[str] = None,
     device: Optional[str] = None,
 ) -> None:
-    """Start an HTTP server that serves Falcon-Mamba completions."""
-    model, tokenizer = load_model(cache_dir=cache_dir, device=device)
-    service = FalconMambaService(model, tokenizer)
-    server = FalconMambaHTTPServer((host, port), FalconMambaHTTPRequestHandler, service)
+    """Start an HTTP server that serves Mamba completions."""
+    # model, tokenizer = load_model(cache_dir=cache_dir, device=device)
+    
+    model = server_factory("TP", 4)
+    model.prepare()
+    tokenizer = AutoTokenizer.from_pretrained("state-spaces/mamba-2.8b-hf")
+    service = MambaService(model, tokenizer)
+    server = MambaHTTPServer((host, port), MambaHTTPRequestHandler, service)
     LOGGER.info(
-        "Serving Falcon-Mamba (%s) on http://%s:%d using device %s",
+        "Serving Mamba (%s) on http://%s:%d",
         MODEL_ID,
         host,
         port,
-        service.device,
+        # service.device,
     )
     try:
         server.serve_forever()
@@ -260,8 +335,8 @@ def run_server(
 
 
 def main() -> None:
-    """CLI entry point for launching the Falcon-Mamba server."""
-    parser = argparse.ArgumentParser(description="Serve Falcon-Mamba via HTTP.")
+    """CLI entry point for launching the Mamba server."""
+    parser = argparse.ArgumentParser(description="Serve Mamba via HTTP.")
     parser.add_argument("--host", default=DEFAULT_HOST, help="Host/IP to bind.")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Port to bind.")
     parser.add_argument(
