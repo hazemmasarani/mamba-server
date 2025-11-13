@@ -10,6 +10,19 @@ from transformers import MambaConfig
 from transformers.activations import ACT2FN
 from transformers.modeling_utils import PreTrainedModel
 from transformers.utils import ModelOutput
+
+import logging 
+
+LOGGER = logging.getLogger(__name__)
+
+if not LOGGER.handlers:  # Avoid duplicate handlers
+    handler = logging.FileHandler("mamba.log", mode="a")
+    # formatter = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+    formatter = logging.Formatter("%(message)s")
+    handler.setFormatter(formatter)
+    LOGGER.addHandler(handler)
+    LOGGER.setLevel(logging.INFO)
+
 # from causal_conv1d import causal_conv1d_fn
 
 class MambaRMSNorm(nn.Module):
@@ -85,7 +98,7 @@ class MambaMixer(nn.Module):
         self.use_bias = config.use_bias
 
     def slow_forward(self, input_states, attention_mask: Optional[torch.LongTensor] = None):
-        # rank = self.config.rank if hasattr(self.config, 'rank') else 0
+        rank = self.config.rank if hasattr(self.config, 'rank') else 0
         world_size = self.config.world_size if hasattr(self.config, 'world_size') else 1
         benchmark = self.config.benchmark["block"]["mixer"]
 
@@ -124,8 +137,10 @@ class MambaMixer(nn.Module):
             grp = self.config.group if hasattr(self.config, "group") else None
             mixer_reduce_start = perf_counter()
             # ssm_parameters = ssm_parameters.to(dtype=torch.float16)
-            start = perf_counter()
+            ssm_start = perf_counter()
             dist.all_reduce(ssm_parameters, group=grp)
+            ssm_end = perf_counter()
+            LOGGER.info(f"SSM Rank {rank} Layer {self.layer_idx} Start {ssm_start} End {ssm_end}")
             # print(f'Mixer All reduce took {perf_counter() - start} seconds')
             self.config.benchmark["block"]["mixer_reduce"].append(perf_counter() - mixer_reduce_start)
 
@@ -418,6 +433,8 @@ class MambaModel(MambaPreTrainedModel):
         # )
         #* TEST ENDS
 
+        mamba_block_start = perf_counter()
+        LOGGER.info(f"Mamba Block rank {rank} Start {mamba_block_start}")
         layer_idx = 0
         for mixer_block in self.layers:
             if self.gradient_checkpointing and self.training:
@@ -425,7 +442,7 @@ class MambaModel(MambaPreTrainedModel):
                     mixer_block.__call__, hidden_states, cache_params, cache_position, attention_mask
                 )
             else:
-                block_start = perf_counter()
+                # block_start = perf_counter()
                 hidden_states = mixer_block(
                     hidden_states,
                     # cache_params=cache_params,
@@ -434,28 +451,32 @@ class MambaModel(MambaPreTrainedModel):
                 )
 
                 layer_idx += 1
-                block_reduce_start = perf_counter()
+                # block_reduce_start = perf_counter()
                 if world_size > 1:
                     # print("ALL REDUCE INSIDE MODEL")
                     grp = self.config.group if hasattr(self.config, "group") else None
                     # Block level quantized all-reduce affects accuracy
                     # if layer_idx > 15:
                     #     hidden_states = hidden_states.to(dtype=torch.float16)
-                    start = perf_counter()
+                    # start = perf_counter()
+                    hidden_start = perf_counter()
                     dist.all_reduce(hidden_states, group=grp)
+                    hidden_end = perf_counter()
+                    LOGGER.info(f"Hidden State Rank {rank} Layer {layer_idx} Start {hidden_start} End {hidden_end}")
                     # print(f'Block {layer_idx} All reduce took {perf_counter() - start} seconds')
                     # hidden_states = hidden_states.to(dtype=torch.float32)
-                block_end = perf_counter()
-                self.config.benchmark["block_reduce"].append(block_end - block_reduce_start)
-                self.config.benchmark["block"]["_total"].append(block_end - block_start)
+                # block_end = perf_counter()
+                # self.config.benchmark["block_reduce"].append(block_end - block_reduce_start)
+                # self.config.benchmark["block"]["_total"].append(block_end - block_start)
 
             if output_hidden_states:
                 all_hidden_states = all_hidden_states + (hidden_states,)
 
             # print(f'[Rank {rank}] | Completed block {mixer_block.layer_idx}')
-        fnorm_start = perf_counter()
         hidden_states = self.norm_f(hidden_states)
-        self.config.benchmark["fnorm"].append(perf_counter() - fnorm_start)
+        Mamba_block_end = perf_counter()
+        LOGGER.info(f"Mamba Block Rank {rank} End {Mamba_block_end}")
+        # LOGGER.info(f"Mamba Block Rank {rank} Time: {Mamba_block_end - mamba_block_start}")afjkl;afjkl;afjkl;afjkl;afjkl;afjkl;afjkl;afjkl;afjkl;afjkl;afjkl;dsz>XChhsaj;ldfsajkl;dsfm.c,xzm/,.zX
 
         if output_hidden_states:
             all_hidden_states = all_hidden_states + (hidden_states,)

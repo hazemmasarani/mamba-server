@@ -19,19 +19,16 @@ DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8000
 LOGGER = logging.getLogger(__name__)
 
-
 def ensure_cache_dir(path: Path) -> None:
     """Create the cache directory if it does not already exist."""
     if not path.exists():
         path.mkdir(parents=True, exist_ok=True)
-
 
 def _resolve_device(explicit_device: Optional[str] = None) -> torch.device:
     """Return the target torch device, prioritising a single GPU when available."""
     if explicit_device:
         return torch.device(explicit_device)
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
 
 def load_model(cache_dir: Optional[Path] = None, device: Optional[str] = None):
     """Load Mamba with a configurable Hugging Face cache location."""
@@ -111,8 +108,6 @@ def generate(
     output_text = tokenizer.decode(output_tokens[0], skip_special_tokens=False)
     print(f"Generated text: {output_text}")
     return output_text
-    
-
 
 class MambaService:
     """Thread-safe inference wrapper around a single-GPU Mamba model."""
@@ -166,7 +161,7 @@ class MambaService:
             self.model, 
             self.tokenizer, 
             prompts, 
-            128, 
+            256, 
             temperature, 
             top_p, 
             min_new_tokens, 
@@ -213,7 +208,6 @@ class MambaService:
         return {
             **response,
         }
-
 
 class MambaHTTPRequestHandler(BaseHTTPRequestHandler):
     """Simple JSON-over-HTTP interface for Mamba generation."""
@@ -289,7 +283,6 @@ class MambaHTTPRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A003 (shadow builtins)
         LOGGER.info("%s - %s", self.address_string(), format % args)
 
-
 class MambaHTTPServer(ThreadingHTTPServer):
     """HTTP server that exposes a Mamba inference service."""
 
@@ -303,7 +296,6 @@ class MambaHTTPServer(ThreadingHTTPServer):
     ):
         super().__init__(server_address, RequestHandlerClass)
         self.service = service
-
 
 def run_server(
     host: str = DEFAULT_HOST,
@@ -332,7 +324,6 @@ def run_server(
         LOGGER.info("Received shutdown signal, closing server...")
     finally:
         server.server_close()
-
 
 def main() -> None:
     """CLI entry point for launching the Mamba server."""
@@ -366,7 +357,6 @@ def main() -> None:
         cache_dir=args.cache_dir,
         device=args.device,
     )
-
 
 if __name__ == "__main__":
     main()

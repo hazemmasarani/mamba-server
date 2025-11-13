@@ -1,1 +1,6 @@
 __pycache__/
+mamba.log
+mamba_128.log
+mamba_256.log
+mamba*.log
+inference_server_working/*
